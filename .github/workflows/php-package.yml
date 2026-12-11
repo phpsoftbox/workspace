@@ -1,0 +1,117 @@
+name: PHP package
+on:
+  workflow_call:
+    inputs:
+      services:
+        description: JSON array of required integration services
+        type: string
+        default: '[]'
+      queue-test-dsn:
+        description: Optional QUEUE_TEST_DSN for the Queue transaction tests
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: PHP checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      mariadb:
+        image: ${{ contains(fromJSON(inputs.services), 'mariadb') && 'mariadb:11' || '' }}
+        env:
+          MARIADB_DATABASE: 'phpsoftbox'
+          MARIADB_USER: 'phpsoftbox'
+          MARIADB_PASSWORD: 'phpsoftbox'
+          MARIADB_ROOT_PASSWORD: 'root'
+          MARIADB_ROOT_HOST: '%'
+        ports: ['127.0.0.2:3306:3306']
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+      mysql:
+        image: ${{ contains(fromJSON(inputs.services), 'mysql') && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_DATABASE: 'phpsoftbox'
+          MYSQL_USER: 'phpsoftbox'
+          MYSQL_PASSWORD: 'phpsoftbox'
+          MYSQL_ROOT_PASSWORD: 'root'
+          MYSQL_ROOT_HOST: '%'
+        ports: ['127.0.0.3:3306:3306']
+        options: >-
+          --health-cmd "mysql -h 127.0.0.1 -uphpsoftbox -pphpsoftbox -e 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+      postgres:
+        image: ${{ contains(fromJSON(inputs.services), 'postgres') && 'postgres:16' || '' }}
+        env:
+          POSTGRES_DB: 'phpsoftbox'
+          POSTGRES_USER: 'phpsoftbox'
+          POSTGRES_PASSWORD: 'phpsoftbox'
+        ports: ['127.0.0.4:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U phpsoftbox -d phpsoftbox"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+      redis:
+        image: ${{ contains(fromJSON(inputs.services), 'redis') && 'redis:7-alpine' || '' }}
+        ports: ['127.0.0.5:6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+      memcached:
+        image: ${{ contains(fromJSON(inputs.services), 'memcached') && 'memcached:1.6-alpine' || '' }}
+        ports: ['127.0.0.6:11211:11211']
+      mongo:
+        image: ${{ contains(fromJSON(inputs.services), 'mongo') && 'mongo:7' || '' }}
+        ports: ['127.0.0.7:27017:27017']
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand({ping:1})'"
+          --health-interval 5s --health-timeout 5s --health-retries 24
+      gotenberg:
+        image: ${{ contains(fromJSON(inputs.services), 'gotenberg') && 'gotenberg/gotenberg:8' || '' }}
+        ports: ['127.0.0.8:3000:3000']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.5'
+          tools: composer:v2
+          coverage: none
+          extensions: curl, dom, fileinfo, gd, intl, mbstring, mongodb-2.5.3, pcntl, pdo_mysql, pdo_pgsql, pdo_sqlite, redis-6.3.0, memcached-3.4.0, simplexml, xmlreader, zip
+      - name: Configure test service hostnames
+        if: inputs.services != '[]'
+        run: |
+          sudo tee -a /etc/hosts >/dev/null <<'HOSTS'
+          127.0.0.2 mariadb
+          127.0.0.3 mysql
+          127.0.0.4 postgres
+          127.0.0.5 redis
+          127.0.0.6 memcached
+          127.0.0.7 mongo
+          127.0.0.8 gotenberg
+          HOSTS
+      - name: Install database dump clients
+        if: contains(fromJSON(inputs.services), 'mysql')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mariadb-client postgresql-client-16
+      - name: Check Gotenberg readiness
+        if: contains(fromJSON(inputs.services), 'gotenberg')
+        run: curl --noproxy '*' --fail --retry 15 --retry-all-errors --retry-delay 2 http://gotenberg:3000/health
+      - run: composer validate
+      - run: composer install --prefer-dist --no-interaction --no-progress
+      - run: composer cs:check
+      - name: Run PHPUnit
+        env:
+          QUEUE_TEST_DSN: ${{ inputs.queue-test-dsn }}
+          SERVICES: ${{ inputs.services }}
+        run: |
+          options=(--no-coverage --display-skipped)
+          if [[ "$SERVICES" != '[]' ]]; then
+            options+=(--fail-on-skipped)
+          fi
+          composer test -- "${options[@]}"
